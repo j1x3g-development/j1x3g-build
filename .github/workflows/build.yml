@@ -1,0 +1,166 @@
+name: Build LineageOS 14.1 for j1x3g
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: Select build type
+        default: debug
+        type: choice
+        options:
+          - debug
+          - release
+  push:
+    branches:
+      - main
+    paths:
+      - 'local_manifest.xml'
+      - '.github/workflows/build.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 10240
+          temp-reserve-mb: 7168
+          swap-size-mb: 10240
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: Checkout CI repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick libssl-dev libxml2 libxml2-utils \
+            lzop pngcrush rsync schedtool squashfs-tools unzip xsltproc zip \
+            zlib1g-dev openjdk-8-jdk python2 libtinfo5 libncurses5
+          for pkg in lib32z1-dev lib32ncurses5-dev lib32readline-dev libncurses5-dev; do
+            sudo apt-get install -y "$pkg" || echo "Optional package not available: $pkg"
+          done
+          sudo update-alternatives --set java /usr/lib/jvm/java-8-openjdk-amd64/jre/bin/java
+          sudo update-alternatives --set javac /usr/lib/jvm/java-8-openjdk-amd64/bin/javac
+          sudo ln -sf /usr/bin/python2 /usr/bin/python
+          # Jack server (cm-14.1) talks TLS 1.1, which OpenJDK 8u291+ disables by default
+          for f in /etc/java-8-openjdk/security/java.security /usr/lib/jvm/java-8-openjdk-amd64/jre/lib/security/java.security; do
+            if [ -f "$f" ]; then
+              sudo sed -i --follow-symlinks -E 's/TLSv1, TLSv1\.1, //; s/, TLSv1, TLSv1\.1//' "$f"
+            fi
+          done
+
+          df -h
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: |
+            ccache-
+
+      - name: Install repo
+        run: |
+          mkdir -p "$HOME/bin" "$GITHUB_WORKSPACE/lineage"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo > "$HOME/bin/repo"
+          chmod a+x "$HOME/bin/repo"
+
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          echo "JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64" >> "$GITHUB_ENV"
+
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@github.com"
+          git config --global color.ui false
+
+          git lfs install
+
+      - name: Sync LineageOS source
+        run: |
+          cd "$GITHUB_WORKSPACE/lineage"
+
+          repo init --depth=1 --git-lfs -u https://github.com/LineageOS/android.git -b cm-14.1
+          mkdir -p .repo/local_manifests
+          cp "$GITHUB_WORKSPACE/local_manifest.xml" .repo/local_manifests/j1x3g.xml
+          repo sync -c -j4 --force-sync --no-clone-bundle --no-tags
+
+      - name: Apply patches
+        run: |
+          cd "$GITHUB_WORKSPACE/lineage"
+
+          (cd device/samsung/j1x3g/patches && bash apply_sprd-diff.sh)
+
+          df -h
+
+      - name: Build LineageOS 14.1
+        run: |
+          export USE_CCACHE=1
+          export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
+          export _JAVA_OPTIONS="-Xmx3g"
+          export ANDROID_JACK_VM_ARGS="-Dfile.encoding=UTF-8 -XX:+TieredCompilation -Xmx3g"
+          mkdir -p "$CCACHE_DIR"
+
+          cd "$GITHUB_WORKSPACE/lineage"
+          if [ -x prebuilts/misc/linux-x86/ccache/ccache ]; then
+            prebuilts/misc/linux-x86/ccache/ccache -M 5G
+          fi
+
+          free -h && df -h
+
+          source build/envsetup.sh
+          lunch lineage_j1x3g-userdebug
+          mka bacon -j2
+
+      - name: Upload ROM
+        uses: actions/upload-artifact@v4
+        with:
+          name: lineage-14.1-j1x3g
+          path: ${{ github.workspace }}/lineage/out/target/product/j1x3g/lineage-14.1-*.zip
+          if-no-files-found: error
+
+      - name: Trigger release workflow
+        if: ${{ inputs.build_type == 'release' }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY }}
+          BUILD_REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::RELEASE_TOKEN secret is not configured, skipping release"
+            exit 0
+          fi
+
+          if [ -z "$RELEASE_REPOSITORY" ]; then
+            echo "::warning::RELEASE_REPOSITORY variable is not configured, skipping release"
+            exit 0
+          fi
+
+          gh api "repos/${RELEASE_REPOSITORY}/dispatches" \
+            -f event_type=build-success \
+            -f "client_payload[run_id]=${RUN_ID}" \
+            -f "client_payload[run_number]=${RUN_NUMBER}" \
+            -f "client_payload[repository]=${BUILD_REPOSITORY}"
+
+      # actions/cache saves only on success; save the compiler cache even on failure
+      - name: Save ccache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.run_id }}
